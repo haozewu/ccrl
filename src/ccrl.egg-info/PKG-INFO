@@ -1,6 +1,6 @@
-Metadata-Version: 2.4
+Metadata-Version: 2.1
 Name: ccrl
-Version: 0.1.0
+Version: 0.2.0
 Summary: Python implementation of the CCRL method from Advanced Engineering Informatics paper DOI 10.1016/j.aei.2025.103297.
 Author: haoze
 License: Apache-2.0
@@ -22,141 +22,108 @@ Requires-Dist: numpy>=1.24
 Requires-Dist: scikit-learn>=1.3.2
 Requires-Dist: tensorboard>=2.0
 Requires-Dist: torch>=2.1.1
-Dynamic: license-file
 
-# ccrl
+# Continual contrastive reinforcement learning (CCRL)
+
+Towards a stronger, environment-aware agent for commercial aero-engine fault diagnosis through long-term optimization under highly imbalanced scenarios.
 
 English | [中文说明](./README.zh-CN.md)
 
-`ccrl` is a Python package implementing the method described in the paper:
+`ccrl` is a Python package implementing the method described in the following paper:
 
-Haoze Wu, Shisheng Zhong, Minghang Zhao, Xuyun Fu, Yongjian Zhang, Song Fu, "Continual contrastive reinforcement learning: Towards stronger agent for environment-aware fault diagnosis of aero-engines through long-term optimization under highly imbalance scenarios", *Advanced Engineering Informatics*, DOI: `10.1016/j.aei.2025.103297`.
+> Wu, H., Zhong, S., Zhao, M., Fu, X., Zhang, Y., and Fu, S. Continual contrastive reinforcement learning: Towards stronger agent for environment-aware fault diagnosis of aero-engines through long-term optimization under highly imbalance scenarios. *Advanced Engineering Informatics*, 65, 103297 (2025). https://doi.org/10.1016/j.aei.2025.103297
 
-- Repository: `https://github.com/haozewu/ccrl`
-- Paper DOI: `10.1016/j.aei.2025.103297`
+## Paper and Project Links
 
-The package is published as `ccrl` on PyPI. This repository contains its source code and documentation.
-
-The CCRL pipeline implemented here includes:
-
-- LSTM autoencoder pretraining
-- contrastive representation learning
-- D3QN-based type identification
-- imbalanced reward design
-- repeated imbalanced cross-validation
+- Paper: *Continual contrastive reinforcement learning: Towards stronger agent for environment-aware fault diagnosis of aero-engines through long-term optimization under highly imbalance scenarios*
+- DOI: [https://doi.org/10.1016/j.aei.2025.103297](https://doi.org/10.1016/j.aei.2025.103297)
+- Repository: [https://github.com/haozewu/ccrl](https://github.com/haozewu/ccrl)
+- PyPI: [https://pypi.org/project/ccrl/](https://pypi.org/project/ccrl/)
 
 ## Installation
 
-```bash
-pip install ccrl
-```
+For the 0.2.0 API, install this checkout with `python -m pip install .` from the repository root. Python 3.10 or later is required.
 
-For local development:
+## Train and predict
 
-```bash
-pip install .
-```
-
-## Quick Start
+Supply a finite array or tensor of shape `(samples, time steps, features)` and one string or numeric label per window. The caller chooses the training and evaluation sets. The short synthetic example exercises all three training stages.
 
 ```python
-from ccrl import CCRLConfig, run_ccrl_diag
+import numpy as np
+from ccrl import CCRL, CCRLConfig
+
+rng = np.random.default_rng(2024)
+y = np.repeat(["normal", "fault_a", "fault_b"], [7, 5, 4])
+X = rng.normal(size=(len(y), 10, 4)).astype("float32")
+X[y == "fault_a", :, 0] += 2
+X[y == "fault_b", :, 1] -= 2
 
 config = CCRLConfig()
 config.data.pretrain_label = "normal"
+config.dqn.autoencoder_epochs = 3
+config.simclr.epochs = 3
+config.dqn.episodes = 6
+config.dqn.learn_when_capacity = 8
+config.dqn.mini_batch = 4
 
-result = run_ccrl_diag(
-    data_path="data/fault_dataset.pkl",
-    config=config,
-    repeats=1,
-    seed=2024,
-    log_dir="logs",
-)
+model = CCRL(config, seed=2024).fit(X, y)
+X_new = rng.normal(size=(2, 10, 4)).astype("float32")
+print(model.predict(X_new))
+print(model.classes_, model.predict_q(X_new))
 
-print(result.mean_f1, result.std_f1)
+model.partial_fit(X_new, ["normal", "fault_b"])
+model.save("ccrl.pt")
+restored = CCRL.load("ccrl.pt", device="cpu")
+print(restored.predict(X_new))
 ```
 
-## CLI
+- `fit` starts a fresh model and fits per-feature MinMax scaling on the supplied training windows. Labels follow their first occurrence unless `config.data.class_order` specifies the full order. Set `pretrain_label` to choose the class for LSTM autoencoder training. When omitted, it uses "normal" (case insensitive) if present, then falls back to the largest class.
+- `predict` returns the original labels in input order. `predict_q` returns action values with columns in `classes_` order. These scores are uncalibrated.
+- `partial_fit` takes one pass over newly labeled windows in the supplied order. Each call forms one episode, ending at the last window. It updates the diagnostic network with replay while keeping the feature scaler, encoder, classes and initial reward weights fixed. It requires a fitted model and known labels. To add classes, fit a fresh model with all classes.
+- `save` includes normalized replay samples, optimizer state, both networks, counters and the agent's random state by default. For sharing, use `model.save("inference.pt", include_training_state=False)` to omit replay and training state. This smaller checkpoint supports prediction only. `CCRL.load` accepts a target device.
 
-```bash
-ccrl --data data/fault_dataset.pkl --repeats 1 --seed 2024 --log-dir logs
-```
+## Training settings
 
-## Input Data Format
+The decoder uses all encoder time steps. Training needs at least two classes, a same-class pair and a contrastive batch size of at least three. A batch without both positive and negative pairs is skipped. A stage that never updates raises an error.
 
-The input file must be a pickle containing a `dict[str, samples]`.
+| Setting | Default | Effect |
+|---|---|---|
+| `config.simclr.positive_reduction` | `"class_mean"` | Average positive-pair losses within each represented class, then across those classes. Use `"pair_mean"` for equal weight per positive pair. |
+| `config.simclr.negative_weight` | `"auto"` | Count same-class unordered pairs divided by different-class pairs across the training set. A positive number overrides this ratio. It scales negative similarities inside the exponential. |
+| `config.simclr.temperature` | `1.0` | Temperature for both positive and negative similarities. |
+| `config.dqn.epsilon` | `None` | The schedule starts at 0.3 and decays to 0.0001 by step 10000 across episodes. A number fixes the probability. |
+| `config.dqn.min_epoch` | `15` | Minimum number of episodes before early stopping. The configured episode budget remains the upper limit. |
 
-- each key is a class label, such as `normal`, `fault_a`, or `bearing_outer`
-- each value must be convertible to a 3D array with shape `(num_samples, seq_len, feature_dim)`
-- all classes must share the same `seq_len` and `feature_dim`
+Replay updates start when the buffer exceeds `learn_when_capacity` and holds at least `mini_batch` samples. Warm-up episodes with no updates do not count against patience. The fitted model exposes `negative_weight_`, `autoencoder_updates_`, `contrastive_updates_` and `agent_.updates`. An optional `fit(..., on_metric=callback)` receives `(name, value, step)`.
 
-Minimal example:
+## Optional repeated evaluation
 
-```python
-{
-    "normal": [
-        [[0.1, 1.2], [0.2, 1.1], [0.3, 1.0]],
-        [[0.0, 1.0], [0.1, 0.9], [0.2, 0.8]],
-    ],
-    "fault_a": [
-        [[1.2, 0.1], [1.1, 0.2], [1.0, 0.3]],
-        [[0.9, 0.0], [0.8, 0.1], [0.7, 0.2]],
-    ],
-    "fault_b": [
-        [[0.5, 2.0], [0.6, 1.9], [0.7, 1.8]],
-        [[0.4, 2.1], [0.5, 2.0], [0.6, 1.9]],
-    ],
-}
-```
-
-This example has:
-
-- `num_classes = 3`
-- `seq_len = 3`
-- `feature_dim = 2`
-
-Save it as pickle:
+The original `run_ccrl_diag` and CLI accept a trusted pickle containing a dictionary of class names mapped to 3D arrays. The wrapper samples an equal test count per class on each repeat and fits a fresh model. It caps the requested count to leave at least one training example per class and a positive pair overall. Use the direct API for custom splits. With the example above:
 
 ```python
 import pickle
+from ccrl import run_ccrl_diag
 
-data = {
-    "normal": [
-        [[0.1, 1.2], [0.2, 1.1], [0.3, 1.0]],
-        [[0.0, 1.0], [0.1, 0.9], [0.2, 0.8]],
-    ],
-    "fault_a": [
-        [[1.2, 0.1], [1.1, 0.2], [1.0, 0.3]],
-        [[0.9, 0.0], [0.8, 0.1], [0.7, 0.2]],
-    ],
-    "fault_b": [
-        [[0.5, 2.0], [0.6, 1.9], [0.7, 1.8]],
-        [[0.4, 2.1], [0.5, 2.0], [0.6, 1.9]],
-    ],
-}
+data = {name: X[y == name] for name in model.classes_.tolist()}
+with open("fault_dataset.pkl", "wb") as file:
+    pickle.dump(data, file)
 
-with open("data/fault_dataset.pkl", "wb") as f:
-    pickle.dump(data, f)
+config.data.test_samples_per_class = 1
+result = run_ccrl_diag("fault_dataset.pkl", config=config, repeats=2, seed=2024)
+print(result.mean_f1, result.std_f1)
 ```
 
-## Configuration Notes
-
-```python
-from ccrl import CCRLConfig
-
-config = CCRLConfig()
-config.data.class_order = ["normal", "fault_a", "fault_b"]
-config.data.pretrain_label = "normal"
-config.data.test_samples_per_class = 2
+```bash
+ccrl --data fault_dataset.pkl --repeats 1 --seed 2024 --log-dir logs
 ```
 
-- `class_order` controls label encoding order and reporting order
-- `pretrain_label` chooses which class is used for AE pretraining
-- `test_samples_per_class` controls how many samples per class are drawn into the test split
+The CLI uses default training settings. Run the tests from this checkout with `PYTHONPATH=src python -m unittest discover -s tests -v`.
 
-## Notes
+## What's new in 0.2.0
 
-This repository is the source distribution of the `ccrl` package, intended for research, reproduction, and further development. It is not an official release from the paper authors unless explicitly stated otherwise. Because this codebase has been extracted, refactored, and generalized for reuse, it may contain engineering adaptations, simplifications, or implementation mistakes. If anything in this repository conflicts with the paper, the original paper should be treated as the authoritative reference.
+CCRL 0.2.0 supports full-sequence decoding, class-balanced contrastive learning and automatic scaling of negative-pair similarities. The new `CCRL` interface supports training, prediction, incremental updates, and saving and loading models.
+
+When upgrading from 0.1, omit `positive_weight`, `model_name` and `multi_process` from your configuration. The updated default temperature and training schedule may affect numerical results.
 
 ## License
 

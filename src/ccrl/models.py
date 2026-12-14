@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import copy
+import math
 import random
 from collections import deque, namedtuple
 
-import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch import nn
 
 from .config import CCRLConfig
 
@@ -23,9 +21,8 @@ class LSTMAutoencoder(nn.Module):
         self.decoder = nn.LSTM(hidden_size, input_size, num_layers, batch_first=True)
 
     def forward(self, x):
-        _, (hidden_state, _) = self.encoder(x)
-        decoder_input = hidden_state[-1].unsqueeze(1).repeat(1, x.size(1), 1)
-        decoded, _ = self.decoder(decoder_input)
+        encoded, _ = self.encoder(x)
+        decoded, _ = self.decoder(encoded)
         return decoded
 
 
@@ -36,192 +33,137 @@ class ProjectionHead(nn.Module):
         self.fc2 = nn.Linear(hidden_dim, output_dim)
 
     def forward(self, x):
-        x = F.relu(self.fc1(x))
-        x = self.fc2(x)
-        return F.normalize(x, dim=1)
+        return F.normalize(self.fc2(F.relu(self.fc1(x))), dim=1)
+
+
+def contrastive_loss(features, labels, *, negative_weight, temperature=1.0, positive_reduction="class_mean"):
+    z = F.normalize(features, dim=1)
+    i, j = torch.triu_indices(len(z), len(z), offset=1, device=z.device)
+    similarities = (z @ z.T)[i, j]
+    same = labels[i] == labels[j]
+    positive, negative = similarities[same], similarities[~same]
+    if not positive.numel() or not negative.numel():
+        return None
+
+    log_neg = torch.logsumexp(negative * (negative_weight / temperature), dim=0)
+    losses = F.softplus(log_neg - positive / temperature)
+    if positive_reduction == "pair_mean":
+        return losses.mean()
+    if positive_reduction != "class_mean":
+        raise ValueError("Unknown positive_reduction")
+    _, index, counts = torch.unique(labels[i[same]], return_inverse=True, return_counts=True)
+    return (losses / counts[index]).sum() / len(counts)
 
 
 class DuelingLstmModel(nn.Module):
-    def __init__(self, encoder_lstm, projection_head, hidden_size, num_layers, num_actions):
+    def __init__(self, encoder_lstm, hidden_size, num_layers, num_actions):
         super().__init__()
         self.num_actions = num_actions
+        encoder_lstm.zero_grad(set_to_none=True)
+        self.ae_lstm = encoder_lstm.requires_grad_(False).eval()
         self.lstm = nn.LSTM(encoder_lstm.hidden_size, hidden_size, num_layers, batch_first=True)
-        for network in [encoder_lstm, projection_head]:
-            for param in network.parameters():
-                param.requires_grad = False
-        encoder_lstm.eval()
-        self.ae_lstm = encoder_lstm
         self.value_stream = nn.Linear(hidden_size, 1)
         self.advantage_stream = nn.Linear(hidden_size, num_actions)
 
     def forward(self, x):
-        x, _ = self.ae_lstm(x)
-        _, (hidden_state, _) = self.lstm(x)
-        x = hidden_state[-1, :, :]
-        value = self.value_stream(x)
-        advantage = self.advantage_stream(x)
+        with torch.no_grad():
+            encoded, _ = self.ae_lstm(x)
+        _, (hidden_state, _) = self.lstm(encoded)
+        value = self.value_stream(hidden_state[-1])
+        advantage = self.advantage_stream(hidden_state[-1])
         return value + (advantage - advantage.mean(dim=1, keepdim=True))
 
 
 class DQN(nn.Module):
-    def __init__(self, network: nn.Module, config: CCRLConfig):
+    def __init__(self, network: nn.Module, config: CCRLConfig, seed: int = 2024):
         super().__init__()
         self.config = config
-        self.policy_net = copy.deepcopy(network).to(config.runtime.device)
-        self.target_net = copy.deepcopy(network).to(config.runtime.device)
-        self.target_net.eval()
-        self.data_pool = deque([], maxlen=config.dqn.memory_capacity)
-        self.loss_func = nn.MSELoss().to(config.runtime.device)
-        self.optimizer = optim.Adam(
-            [
-                {"params": self.policy_net.value_stream.parameters(), "lr": config.dqn.learning_rate},
-                {"params": self.policy_net.advantage_stream.parameters(), "lr": config.dqn.learning_rate},
-                {"params": self.policy_net.lstm.parameters(), "lr": config.dqn.learning_rate},
-            ]
+        self.policy_net = network.to(config.runtime.device)
+        self.target_net = copy.deepcopy(self.policy_net).requires_grad_(False).eval()
+        for layer in self.target_net.modules():
+            if isinstance(layer, nn.LSTM):
+                layer.flatten_parameters()
+        self.data_pool = deque(maxlen=config.dqn.memory_capacity)
+        self.optimizer = torch.optim.Adam(
+            (p for p in self.policy_net.parameters() if p.requires_grad), lr=config.dqn.learning_rate
         )
+        self.rng = random.Random(seed)
+        self.global_step = 0
+        self.updates = 0
 
-    def choose_action(self, state, usage, epsilon):
-        if usage == "train" and np.random.uniform() < epsilon:
-            return {
-                "type": "random",
-                "value": torch.tensor(
-                    [[random.randrange(self.policy_net.num_actions)]],
-                    device=self.config.runtime.device,
-                    dtype=torch.long,
-                ),
-            }
-        with torch.no_grad():
-            return {"type": "net", "value": self.policy_net(state)}
+    @property
+    def epsilon(self):
+        cfg = self.config.dqn
+        if cfg.epsilon is not None:
+            return cfg.epsilon
+        if not self.updates:
+            return cfg.initial_epsilon
+        if self.global_step >= cfg.epsilon_decay_steps:
+            return cfg.final_epsilon
+        progress = self.global_step / cfg.epsilon_decay_steps
+        return cfg.initial_epsilon + (cfg.final_epsilon - cfg.initial_epsilon) * progress
 
-    def store_data(self, *args):
-        self.data_pool.append(Transition(*args))
+    @torch.no_grad()
+    def choose_action(self, state):
+        if self.rng.random() < self.epsilon:
+            return self.rng.randrange(self.policy_net.num_actions)
+        return int(self.policy_net(state).argmax(dim=1).item())
+
+    def observe(self, state, action, next_state, reward):
+        self.data_pool.append(Transition(state, action, next_state, reward))
+        self.global_step += 1
+        if len(self.data_pool) < self.config.dqn.replay_start:
+            return None
+        loss = self.learn()
+        if self.global_step % self.config.dqn.target_update_interval == 0:
+            self.target_net.load_state_dict(self.policy_net.state_dict())
+        return loss
 
     def learn(self):
-        transitions = random.sample(self.data_pool, self.config.dqn.mini_batch)
-        batch = Transition(*zip(*transitions))
-        non_final_mask = torch.tensor(
-            tuple(map(lambda s: s is not None, batch.next_state)),
-            device=self.config.runtime.device,
-            dtype=torch.bool,
-        )
-        non_final_next_states = torch.cat([s for s in batch.next_state if s is not None])
-        state_batch = torch.cat(batch.state)
-        action_batch = torch.cat(batch.action)
-        reward_batch = torch.as_tensor(batch.reward, dtype=torch.float32).to(self.config.runtime.device)
+        cfg = self.config.dqn
+        batch = Transition(*zip(*self.rng.sample(self.data_pool, cfg.mini_batch)))
+        device = self.config.runtime.device
+        states = torch.cat(batch.state)
+        actions = torch.tensor(batch.action, dtype=torch.long, device=device).view(-1, 1)
+        targets = torch.tensor(batch.reward, dtype=torch.float32, device=device)
+        nonterminal = [i for i, state in enumerate(batch.next_state) if state is not None]
+        with torch.no_grad():
+            if nonterminal and cfg.gamma:
+                next_states = torch.cat([batch.next_state[i] for i in nonterminal])
+                selected = self.policy_net(next_states).argmax(1, keepdim=True)
+                future = self.target_net(next_states).gather(1, selected).squeeze(1)
+                targets[nonterminal] += cfg.gamma * future
 
-        state_action_values = self.policy_net(state_batch).gather(1, action_batch)
-        next_state_actions = torch.zeros(self.config.dqn.mini_batch, device=self.config.runtime.device, dtype=torch.long)
-        next_state_actions[non_final_mask] = self.policy_net(non_final_next_states).argmax(1).detach()
-        next_state_values = torch.zeros(self.config.dqn.mini_batch, device=self.config.runtime.device)
-        next_state_values[non_final_mask] = (
-            self.target_net(non_final_next_states)
-            .gather(1, next_state_actions[non_final_mask].unsqueeze(1))
-            .squeeze(1)
-            .detach()
-        )
-        expected_state_action_values = (next_state_values * self.config.dqn.gamma) + reward_batch
-
-        loss = self.loss_func(state_action_values, expected_state_action_values.unsqueeze(1))
+        q = self.policy_net(states).gather(1, actions).squeeze(1)
+        loss = F.mse_loss(q, targets)
+        value = loss.item()
+        if not math.isfinite(value):
+            raise FloatingPointError("Non-finite DQN loss")
         self.optimizer.zero_grad()
         loss.backward()
         self.optimizer.step()
-        return loss.item()
+        self.updates += 1
+        return value
 
+    def training_state(self):
+        return {
+            "target": self.target_net.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "pool": [tuple(item) for item in self.data_pool],
+            "global_step": self.global_step,
+            "updates": self.updates,
+            "rng": self.rng.getstate(),
+        }
 
-def train_autoencoder(model: LSTMAutoencoder, train_data: torch.Tensor, config: CCRLConfig, writer, logger):
-    min_loss = np.inf
-    keep_times = 0
-    criterion = nn.MSELoss()
-    optimizer = optim.Adam(model.parameters(), lr=config.dqn.autoencoder_lr)
-    dataloader = DataLoader(train_data, batch_size=1, shuffle=True, drop_last=False)
-
-    for epoch in range(config.dqn.autoencoder_epochs):
-        model.train()
-        running_loss = 0.0
-        for batch_data in dataloader:
-            optimizer.zero_grad()
-            outputs = model(batch_data)
-            loss = criterion(outputs, batch_data)
-            loss.backward()
-            optimizer.step()
-            running_loss += loss.item()
-        writer.add_scalar("loss/autoencoder", running_loss, epoch + 1)
-        if epoch % 10 == 0:
-            logger.info("AE epoch %s loss %.4f", epoch + 1, running_loss)
-        if running_loss < min_loss:
-            min_loss = running_loss
-            keep_times = 0
-        else:
-            keep_times += 1
-            if keep_times >= config.dqn.autoencoder_patience:
-                logger.info("AE early stop at epoch %s", epoch + 1)
-                break
-
-
-def get_positive_negative_pairs(features, labels):
-    positive_pairs = []
-    negative_pairs = []
-    batch_size = features.size(0)
-    for i in range(batch_size):
-        for j in range(i + 1, batch_size):
-            if labels[i] == labels[j]:
-                positive_pairs.append((features[i], features[j]))
-            else:
-                negative_pairs.append((features[i], features[j]))
-    return positive_pairs, negative_pairs
-
-
-def contrastive_loss(positive_pairs, negative_pairs, config: CCRLConfig):
-    temperature = config.simclr.temperature
-    pos_weight = config.simclr.positive_weight
-    neg_weight = config.simclr.negative_weight
-    loss = 0.0
-    negative_similarities = [
-        torch.exp(neg_weight * F.cosine_similarity(neg1.unsqueeze(0), neg2.unsqueeze(0), dim=-1) / temperature)
-        for neg1, neg2 in negative_pairs
-    ]
-    sum_negative_similarities = sum(negative_similarities)
-    for pos1, pos2 in positive_pairs:
-        positive_similarity = F.cosine_similarity(pos1.unsqueeze(0), pos2.unsqueeze(0), dim=-1) / temperature
-        loss -= pos_weight * torch.log(
-            torch.exp(positive_similarity) / (torch.exp(positive_similarity) + sum_negative_similarities)
-        )
-    return loss / max(len(positive_pairs), 1)
-
-
-def train_simclr(encoder_lstm: nn.LSTM, projection_head: ProjectionHead, train_data, config: CCRLConfig, writer, logger):
-    optimizer = optim.Adam(
-        [
-            {"params": encoder_lstm.parameters(), "lr": config.simclr.encoder_lr},
-            {"params": projection_head.parameters(), "lr": config.simclr.projector_lr},
-        ]
-    )
-    data_loader = DataLoader(train_data, batch_size=config.simclr.batch_size, shuffle=True)
-    min_loss = np.inf
-    keep_times = 0
-    for epoch in range(config.simclr.epochs):
-        running_loss = 0.0
-        projection_head.train()
-        for features, labels in data_loader:
-            optimizer.zero_grad()
-            encoded, _ = encoder_lstm(features)
-            lstm_features = encoded.flatten(1, 2)
-            projections = projection_head(lstm_features)
-            positive_pairs, negative_pairs = get_positive_negative_pairs(projections, labels)
-            if not positive_pairs or not negative_pairs:
-                continue
-            loss = contrastive_loss(positive_pairs, negative_pairs, config)
-            loss.backward()
-            optimizer.step()
-            running_loss += loss.item()
-        writer.add_scalar("loss/simclr", running_loss, epoch + 1)
-        if epoch % 10 == 0:
-            logger.info("SimCLR epoch %s loss %.4f", epoch + 1, running_loss)
-        if running_loss < min_loss:
-            min_loss = running_loss
-            keep_times = 0
-        else:
-            keep_times += 1
-            if keep_times >= config.simclr.early_stop_patience:
-                logger.info("SimCLR early stop at epoch %s", epoch + 1)
-                break
+    def restore_training_state(self, state):
+        self.target_net.load_state_dict(state["target"])
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.global_step = state["global_step"]
+        self.updates = state["updates"]
+        self.rng.setstate(state["rng"])
+        device = self.config.runtime.device
+        self.data_pool.clear()
+        for x, action, next_x, reward in state["pool"]:
+            self.data_pool.append(
+                Transition(x.to(device), action, None if next_x is None else next_x.to(device), reward)
+            )

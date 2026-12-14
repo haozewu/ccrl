@@ -23,4 +23,9 @@ def main():
         seed=args.seed,
         log_dir=args.log_dir,
     )
-    print(json.dumps({"mean_f1": result.mean_f1, "std_f1": result.std_f1, "folds": len(result.folds)}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {"mean_f1": result.mean_f1, "std_f1": result.std_f1, "folds": len(result.folds)},
+            ensure_ascii=False,
+        )
+    )

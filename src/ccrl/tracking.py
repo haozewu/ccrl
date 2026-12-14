@@ -5,11 +5,6 @@ from pathlib import Path
 
 import coloredlogs
 
-try:
-    from torch.utils.tensorboard import SummaryWriter
-except Exception:  # pragma: no cover
-    SummaryWriter = None
-
 
 class NullWriter:
     def add_scalar(self, *args, **kwargs) -> None:
@@ -20,9 +15,10 @@ class NullWriter:
 
 
 def create_logger(name: str, log_dir: str | Path | None = None) -> logging.Logger:
-    logger = logging.getLogger(name)
+    logger = logging.getLogger(name if log_dir is None else f"{name}.{Path(log_dir).resolve()}")
     if logger.handlers:
         return logger
+    logger.propagate = False
     logger.setLevel(logging.INFO)
     coloredlogs.install(
         level="INFO",
@@ -40,7 +36,11 @@ def create_logger(name: str, log_dir: str | Path | None = None) -> logging.Logge
 
 
 def create_writer(log_dir: str | Path | None):
-    if log_dir is None or SummaryWriter is None:
+    if log_dir is None:
+        return NullWriter()
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError:
         return NullWriter()
     path = Path(log_dir)
     path.mkdir(parents=True, exist_ok=True)

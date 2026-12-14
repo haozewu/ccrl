@@ -1,50 +1,40 @@
 from __future__ import annotations
 
-from torch import nn
-from torch.utils.data import DataLoader
-
-from .config import CCRLConfig
+from .models import DQN
 
 
-def give_reward(predicted, actual, imbalance_rate):
-    if predicted == actual:
-        return imbalance_rate[int(actual)]
-    return -1 * imbalance_rate[int(actual)]
+def run_episode(agent: DQN, features, labels, rewards, *, shuffle, report=None):
+    agent.policy_net.train()
+    agent.policy_net.ae_lstm.eval()
+    order = list(range(len(labels)))
+    if shuffle:
+        agent.rng.shuffle(order)
 
+    def state_at(pos):
+        if pos == len(order):
+            return None
+        index = order[pos]
+        return features[index : index + 1].to(agent.config.runtime.device, copy=True)
 
-class FaultDiagnosisGame:
-    def __init__(self, dataset, config: CCRLConfig, imbalance_rate):
-        self.config = config
-        self.imbalance_rate = imbalance_rate
-        self.loss_func = nn.CrossEntropyLoss().to(config.runtime.device)
-        self.train_loader = DataLoader(
-            dataset,
-            shuffle=True,
-            num_workers=config.runtime.num_workers,
-            pin_memory=config.runtime.pin_memory,
-        )
-
-    def reset(self):
-        self.data_iter = iter(self.train_loader)
-        self.finished = False
-        single_sample = next(self.data_iter)
-        self.answer = single_sample[1]
-        return single_sample[0]
-
-    def step(self, action, usage):
-        self.finished = len(self.train_loader) == self.data_iter._num_yielded
-        if action["type"] == "net":
-            loss = self.loss_func(action["value"], self.answer)
-            action_tensor = action["value"].max(1)[1].view(1, 1)
-        else:
-            loss = 0
-            action_tensor = action["value"]
-        reward = give_reward(action_tensor, self.answer, self.imbalance_rate)
-        if reward > 0 and self.finished:
-            reward += self.config.dqn.reward_plus
-        msg = {"fault_type": self.answer, "is_correct": reward > 0}
-        if not self.finished:
-            single_sample = next(self.data_iter)
-            self.answer = single_sample[1]
-            return single_sample[0], reward, action_tensor, loss, msg
-        return None, reward, action_tensor, loss, msg
+    state = state_at(0)
+    loss_sum = reward_sum = 0.0
+    initial_updates = agent.updates
+    for pos, index in enumerate(order):
+        label = labels[index]
+        epsilon = agent.epsilon
+        action = agent.choose_action(state)
+        next_state = state_at(pos + 1)
+        reward = rewards[label] if action == label else -rewards[label]
+        if action == label and next_state is None:
+            reward += agent.config.dqn.reward_plus
+        loss = agent.observe(state, action, next_state, reward)
+        if loss is not None:
+            loss_sum += loss
+            if report is not None:
+                report("loss_step", loss, agent.global_step)
+                report("epsilon_step", epsilon, agent.global_step)
+        reward_sum += reward
+        state = next_state
+    agent.policy_net.eval()
+    updates = agent.updates - initial_updates
+    return (loss_sum / updates if updates else None), reward_sum

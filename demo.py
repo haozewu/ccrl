@@ -35,7 +35,6 @@ def main() -> int:
         return 1
 
     config = CCRLConfig()
-    config.data.pretrain_label = "normal"
     result = run_ccrl_diag(
         data_path=data_path,
         config=config,
@@ -43,7 +42,13 @@ def main() -> int:
         seed=2024,
         log_dir=ROOT / "logs",
     )
-    print(json.dumps({"data": str(data_path), "mean_f1": result.mean_f1, "std_f1": result.std_f1}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {"data": str(data_path), "mean_f1": result.mean_f1, "std_f1": result.std_f1},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
